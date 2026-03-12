@@ -1,0 +1,362 @@
+local service = {}
+local CmdrConfig = require(game.ReplicatedStorage.Configs.Cmdr)
+
+local function isAdmin(userId)
+	return table.find(CmdrConfig.Admins, userId) ~= nil
+end
+
+local function clearContainerTools(container)
+	if not container then
+		return
+	end
+
+	for _, child in ipairs(container:GetChildren()) do
+		if child:IsA("Tool") then
+			child:Destroy()
+		end
+	end
+end
+
+local function resetTableInPlace(target, template)
+	for key in pairs(target) do
+		target[key] = nil
+	end
+
+	for key, value in pairs(template) do
+		target[key] = value
+	end
+end
+
+local function resolveTargetPlayer(players, value)
+	if value == nil then
+		return nil
+	end
+
+	if typeof(value) == "Instance" and value:IsA("Player") then
+		return value
+	end
+
+	if type(value) == "string" then
+		local lowered = string.lower(value)
+		for _, otherPlayer in ipairs(players:GetPlayers()) do
+			if string.lower(otherPlayer.Name) == lowered or string.lower(otherPlayer.DisplayName) == lowered then
+				return otherPlayer
+			end
+		end
+	end
+
+	return nil
+end
+
+function service.init(runtime)
+	runtime.initPlotNumberAttributes()
+
+	local resetOwnDataRemote = runtime.Remotes:FindFirstChild("AdminResetOwnData")
+	if not resetOwnDataRemote then
+		resetOwnDataRemote = Instance.new("RemoteFunction")
+		resetOwnDataRemote.Name = "AdminResetOwnData"
+		resetOwnDataRemote.Parent = runtime.Remotes
+	end
+
+	local function resetPlayerData(requestingPlayer, targetPlayer)
+		if not isAdmin(requestingPlayer.UserId) then
+			return false, "You do not have permission to run this command."
+		end
+
+		targetPlayer = targetPlayer or requestingPlayer
+
+		local data = runtime.PlayerData[targetPlayer.UserId]
+		if not data then
+			return false, "No player data loaded."
+		end
+
+		clearContainerTools(targetPlayer:FindFirstChild("Backpack"))
+		clearContainerTools(targetPlayer.Character)
+
+		local playerFolder = runtime.getPlayerGarbageFolder(targetPlayer)
+		if playerFolder then
+			for _, child in ipairs(playerFolder:GetChildren()) do
+				child:Destroy()
+			end
+		end
+
+		local freshData = runtime.deepCopy(runtime.DefaultData)
+		freshData.GrowSpeedLevel = 0
+		freshData.GrowSpeedUpgraded = nil
+		freshData.MagicCakeExpiresAt = 0
+		resetTableInPlace(data, freshData)
+
+		runtime.ensureLeaderstats(targetPlayer, data)
+		runtime.refreshMagicCakeBuff(targetPlayer, data)
+		runtime.sendState(targetPlayer, data)
+		pcall(function()
+			runtime.Remotes.UpdateStep:FireClient(targetPlayer, 1)
+		end)
+
+		local saveOk = runtime.saveData(targetPlayer)
+		task.defer(function()
+			targetPlayer:LoadCharacter()
+		end)
+
+		if saveOk == false then
+			return false, string.format("%s data reset in memory, but saving failed.", targetPlayer.Name)
+		end
+
+		if targetPlayer == requestingPlayer then
+			return true, "Your data was reset and your character is reloading."
+		end
+
+		return true, string.format("%s's data was reset and their character is reloading.", targetPlayer.Name)
+	end
+
+	resetOwnDataRemote.OnServerInvoke = function(player, requestedTarget)
+		if not isAdmin(player.UserId) then
+			return false, "You do not have permission to run this command."
+		end
+
+		local targetPlayer = resolveTargetPlayer(runtime.Players, requestedTarget) or player
+		if requestedTarget ~= nil and targetPlayer == player then
+			local matchedSelf = false
+			if typeof(requestedTarget) == "Instance" and requestedTarget == player then
+				matchedSelf = true
+			elseif type(requestedTarget) == "string" then
+				local lowered = string.lower(requestedTarget)
+				matchedSelf = lowered == string.lower(player.Name) or lowered == string.lower(player.DisplayName)
+			end
+
+			if not matchedSelf then
+				return false, "Target player not found."
+			end
+		end
+
+		return resetPlayerData(player, targetPlayer)
+	end
+
+	runtime.Players.PlayerAdded:Connect(function(player)
+		local savedData
+		if runtime.DataStore then
+			local success, err = pcall(function()
+				savedData = runtime.DataStore:GetAsync("player_" .. player.UserId)
+			end)
+			if not success then
+				pcall(function()
+					player:SetAttribute("LastLoadError", tostring(err))
+				end)
+				warn(string.format("[LoadData] Failed for %s (%s): %s", player.Name, player.UserId, tostring(err)))
+			else
+				pcall(function()
+					player:SetAttribute("LastLoadError", "")
+				end)
+			end
+		end
+
+		local data
+		if savedData then
+			data = runtime.deepMerge(runtime.deepCopy(runtime.DefaultData), savedData)
+		else
+			data = runtime.deepCopy(runtime.DefaultData)
+		end
+		if data.GrowSpeedLevel == nil then
+			data.GrowSpeedLevel = data.GrowSpeedUpgraded and 3 or 0
+		else
+			data.GrowSpeedLevel = math.clamp(math.floor(tonumber(data.GrowSpeedLevel) or 0), 0, 4)
+		end
+		data.GrowSpeedUpgraded = nil
+		data.MagicCakeExpiresAt = math.max(tonumber(data.MagicCakeExpiresAt) or 0, 0)
+		data.OwnedTools = data.OwnedTools or {}
+		data.OwnedTools.Shovel = math.max(tonumber(data.OwnedTools.Shovel) or 0, 1)
+
+		runtime.PlayerData[player.UserId] = data
+		runtime.ensureLeaderstats(player, data)
+		local savedPlotNumber = runtime.inferSavedPlotNumber(data)
+		data.LastPlotNumber = savedPlotNumber
+		local plot = runtime.assignPlot(player, savedPlotNumber)
+		runtime.firePlayerAdded(player, data, plot, savedPlotNumber)
+
+		local function bindBackpack(backpack)
+			runtime.fireBackpackAdded(player, backpack, data, plot)
+		end
+
+		player.ChildAdded:Connect(function(child)
+			if child.Name == "Backpack" then
+				bindBackpack(child)
+			end
+		end)
+
+		local existingBackpack = player:FindFirstChild("Backpack")
+		if existingBackpack then
+			bindBackpack(existingBackpack)
+		end
+
+		player.CharacterAdded:Connect(function(character)
+			runtime.sendState(player, data)
+
+			if plot then
+				local spawn = plot:FindFirstChild("SpawnLocation")
+				local hrp = character:FindFirstChild("HumanoidRootPart") or character:WaitForChild("HumanoidRootPart", 5)
+				if spawn and hrp then
+					hrp.CFrame = spawn.CFrame + Vector3.new(0, 3, 0)
+				end
+			end
+
+			pcall(function()
+				runtime.Remotes.UpdatePlotScreen:FireClient(player)
+			end)
+
+			for seedName, count in pairs(data.Seeds or {}) do
+				if count > 0 then
+					for _ = 1, count do
+						runtime.giveSeedTool(player, seedName)
+					end
+				end
+			end
+
+			for toolName, count in pairs(data.OwnedTools or {}) do
+				if count > 0 then
+					for _ = 1, count do
+						runtime.giveOwnedTool(player, toolName)
+					end
+				end
+			end
+
+			local hasShovel = false
+			for _, container in ipairs({ player:FindFirstChild("Backpack"), character }) do
+				if container and container:FindFirstChild("Shovel") then
+					hasShovel = true
+					break
+				end
+			end
+			if not hasShovel then
+				runtime.giveOwnedTool(player, "Shovel")
+			end
+
+			for oreUUID, ore in pairs(data.CollectedOres or {}) do
+				if ore and ore.Name then
+					runtime.createCollectedTool(player, oreUUID, ore.Name, ore.Variant, ore.Weight)
+				end
+			end
+
+			if not data.Tutorial.Completed and data.Tutorial.Step <= 4 then
+				pcall(function()
+					runtime.Remotes.UpdateStep:FireClient(player, data.Tutorial.Step)
+				end)
+			end
+
+			runtime.fireCharacterAdded(player, character, data, plot)
+		end)
+	end)
+
+	runtime.Players.PlayerRemoving:Connect(function(player)
+		runtime.saveData(player)
+		runtime.unassignPlot(player)
+		runtime.PlayerData[player.UserId] = nil
+	end)
+
+	task.spawn(function()
+		while true do
+			task.wait(120)
+			for _, player in ipairs(runtime.Players:GetPlayers()) do
+				pcall(function()
+					runtime.saveData(player)
+				end)
+			end
+		end
+	end)
+
+	game:BindToClose(function()
+		for _, player in ipairs(runtime.Players:GetPlayers()) do
+			pcall(function()
+				runtime.saveData(player)
+			end)
+		end
+		task.wait(1)
+	end)
+
+	runtime.PlayerDataRemotes.Start.OnServerEvent:Connect(function(player)
+		local data = runtime.PlayerData[player.UserId]
+		if data then
+			runtime.sendState(player, data)
+		end
+	end)
+
+	runtime.PlayerDataRemotes.getData.OnServerInvoke = function(player)
+		return runtime.PlayerData[player.UserId]
+	end
+
+	runtime.PlayerDataRemotes.GoHome.OnServerEvent:Connect(function(player)
+		local plot = runtime.PlotAssignments[player.UserId]
+		if not plot then
+			return
+		end
+
+		local character = player.Character
+		local hrp = character and character:FindFirstChild("HumanoidRootPart")
+		if not hrp then
+			return
+		end
+
+		local backToPlot = plot:FindFirstChild("BackToPlot")
+		if backToPlot then
+			hrp.CFrame = backToPlot.CFrame + Vector3.new(0, 2, 0)
+			return
+		end
+
+		local spawn = plot:FindFirstChild("SpawnLocation")
+		if spawn then
+			hrp.CFrame = spawn.CFrame + Vector3.new(0, 3, 0)
+		end
+	end)
+
+	runtime.Remotes.TutorialStep.OnServerEvent:Connect(function(player, step)
+		runtime.sendUpdate(player, {{
+			action = "UpdateStep",
+			Step = step,
+			Completed = false,
+		}})
+	end)
+
+	runtime.Remotes.UpdateStep.OnServerEvent:Connect(function(player, step)
+		local completed = step >= 5
+		runtime.sendUpdate(player, {{
+			action = "UpdateStep",
+			Step = step,
+			Completed = completed,
+		}})
+		pcall(function()
+			runtime.Remotes.UpdateStep:FireClient(player, step)
+		end)
+	end)
+
+	runtime.Remotes.Step3rdComplete.OnServerEvent:Connect(function(player)
+		runtime.sendUpdate(player, {{
+			action = "UpdateStep",
+			Step = 4,
+			Completed = false,
+		}})
+		pcall(function()
+			runtime.Remotes.UpdateStep:FireClient(player, 4)
+		end)
+	end)
+
+	runtime.Remotes.ChangeSettings.OnServerEvent:Connect(function(player, key, value)
+		local data = runtime.PlayerData[player.UserId]
+		if data and data.Settings[key] ~= nil then
+			data.Settings[key] = value
+			runtime.scheduleSave(player, 1)
+		end
+	end)
+
+	runtime.Remotes.UpdatePlotScreen.OnServerEvent:Connect(function()
+		for _, otherPlayer in ipairs(runtime.Players:GetPlayers()) do
+			pcall(function()
+				runtime.Remotes.UpdatePlotScreen:FireClient(otherPlayer)
+			end)
+		end
+	end)
+
+	runtime.Remotes.os.OnServerInvoke = function()
+		return os.time()
+	end
+end
+
+return service
